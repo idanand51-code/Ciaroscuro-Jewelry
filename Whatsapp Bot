@@ -1,0 +1,936 @@
+// /whatsapp_crm_bot.js
+/**
+ * WhatsApp CRM Bot + Web Admin (Browser UI)
+ *
+ * What you get:
+ * - WhatsApp Cloud API webhook (verify + receive messages)
+ * - One-command order creation:
+ *   הזמנה שם=...; טלפון=...; משלוח|איסוף; כתובת=...; פריטים=SKUxQTY,SKUxQTY; הערות=...
+ * - CRM DB (SQLite): customers, products, orders, order_items, inventory_movements
+ * - Web Admin UI (HTML) with Basic Auth:
+ *   /admin (dashboard), /admin/orders, /admin/customers, /admin/products
+ *
+ * Run:
+ *   npm init -y
+ *   npm i express axios dotenv better-sqlite3
+ *   node whatsapp_crm_bot.js
+ *
+ * .env example:
+ *   PORT=3000
+ *   VERIFY_TOKEN=your_verify_token
+ *   WHATSAPP_TOKEN=EAAG...
+ *   PHONE_NUMBER_ID=123456789
+ *   WA_BASE_URL=https://graph.facebook.com/v20.0
+ *   BUSINESS_NAME=העסק שלי
+ *
+ *   ADMIN_BASIC_USER=admin
+ *   ADMIN_BASIC_PASS=change-me
+ */
+
+"use strict";
+
+require("dotenv").config();
+const express = require("express");
+const axios = require("axios");
+const Database = require("better-sqlite3");
+
+const PORT = parseInt(process.env.PORT || "3000", 10);
+const VERIFY_TOKEN = process.env.VERIFY_TOKEN || "";
+const WHATSAPP_TOKEN = process.env.WHATSAPP_TOKEN || "";
+const PHONE_NUMBER_ID = process.env.PHONE_NUMBER_ID || "";
+const WA_BASE_URL = process.env.WA_BASE_URL || "https://graph.facebook.com/v20.0";
+const BUSINESS_NAME = process.env.BUSINESS_NAME || "העסק שלנו";
+
+const ADMIN_BASIC_USER = process.env.ADMIN_BASIC_USER || "admin";
+const ADMIN_BASIC_PASS = process.env.ADMIN_BASIC_PASS || "change-me";
+
+const app = express();
+app.use(express.json({ limit: "2mb" }));
+app.use(express.urlencoded({ extended: true }));
+
+// ------------------------------
+// DB
+// ------------------------------
+const db = new Database("crm.db");
+db.pragma("journal_mode = WAL");
+
+function nowIso() {
+  return new Date().toISOString();
+}
+
+function initDb() {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS customers (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      phone TEXT NOT NULL UNIQUE,
+      name TEXT,
+      profile_name TEXT,
+      address TEXT,
+      notes TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      last_order_at TEXT,
+      total_orders INTEGER NOT NULL DEFAULT 0,
+      total_spent INTEGER NOT NULL DEFAULT 0
+    );
+
+    CREATE TABLE IF NOT EXISTS products (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      sku TEXT NOT NULL UNIQUE,
+      name TEXT NOT NULL,
+      price INTEGER NOT NULL,
+      stock_qty INTEGER NOT NULL DEFAULT 0,
+      min_stock INTEGER NOT NULL DEFAULT 0,
+      is_active INTEGER NOT NULL DEFAULT 1,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS orders (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      order_number INTEGER NOT NULL UNIQUE,
+      customer_id INTEGER NOT NULL,
+      status TEXT NOT NULL,
+      source TEXT NOT NULL,
+      delivery_mode TEXT,
+      address TEXT,
+      notes TEXT,
+      total_amount INTEGER NOT NULL,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      FOREIGN KEY(customer_id) REFERENCES customers(id)
+    );
+
+    CREATE TABLE IF NOT EXISTS order_items (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      order_id INTEGER NOT NULL,
+      sku TEXT,
+      name TEXT NOT NULL,
+      qty INTEGER NOT NULL,
+      unit_price INTEGER NOT NULL,
+      line_total INTEGER NOT NULL,
+      FOREIGN KEY(order_id) REFERENCES orders(id)
+    );
+
+    CREATE TABLE IF NOT EXISTS inventory_movements (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      product_id INTEGER NOT NULL,
+      movement_type TEXT NOT NULL,
+      quantity INTEGER NOT NULL,
+      reason TEXT NOT NULL,
+      order_id INTEGER,
+      created_at TEXT NOT NULL,
+      FOREIGN KEY(product_id) REFERENCES products(id),
+      FOREIGN KEY(order_id) REFERENCES orders(id)
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_orders_created ON orders(created_at);
+    CREATE INDEX IF NOT EXISTS idx_items_order ON order_items(order_id);
+    CREATE INDEX IF NOT EXISTS idx_movements_product ON inventory_movements(product_id);
+  `);
+}
+
+// ------------------------------
+// WhatsApp API helpers
+// ------------------------------
+function waEnabled() {
+  return Boolean(WHATSAPP_TOKEN && PHONE_NUMBER_ID);
+}
+
+async function sendWhatsAppText(to, body) {
+  if (!waEnabled()) return;
+  const url = `${WA_BASE_URL}/${PHONE_NUMBER_ID}/messages`;
+  const payload = {
+    messaging_product: "whatsapp",
+    to,
+    type: "text",
+    text: { preview_url: false, body: String(body).slice(0, 4000) },
+  };
+  await axios.post(url, payload, {
+    headers: { Authorization: `Bearer ${WHATSAPP_TOKEN}` },
+    timeout: 15000,
+  });
+}
+
+function extractIncomingTextMessages(payload) {
+  const out = [];
+  const entry = payload?.entry || [];
+  for (const e of entry) {
+    const changes = e?.changes || [];
+    for (const c of changes) {
+      const value = c?.value || {};
+      const contacts = value?.contacts || [];
+      const messages = value?.messages || [];
+      const profileName = contacts?.[0]?.profile?.name || null;
+
+      for (const msg of messages) {
+        if (msg?.type !== "text") continue;
+        const from = msg?.from;
+        const text = msg?.text?.body;
+        if (!from || !text) continue;
+        out.push({ from: String(from), profileName, text: String(text) });
+      }
+    }
+  }
+  return out;
+}
+
+// ------------------------------
+// Core CRM helpers
+// ------------------------------
+function normalizeText(s) {
+  return String(s || "").trim().replace(/\s+/g, " ");
+}
+
+function getProductBySku(sku) {
+  return db.prepare("SELECT * FROM products WHERE sku=?").get(String(sku).toUpperCase());
+}
+
+function listActiveProducts() {
+  return db
+    .prepare(
+      `SELECT sku, name, price, stock_qty
+       FROM products
+       WHERE is_active=1
+       ORDER BY name ASC`
+    )
+    .all();
+}
+
+function formatMenu(products) {
+  if (!products.length) return "אין מוצרים פעילים כרגע.";
+  const lines = [`תפריט ${BUSINESS_NAME}:`];
+  for (const p of products) {
+    lines.push(`- ${p.sku}: ${p.name} (${p.price}₪) | מלאי: ${p.stock_qty}`);
+  }
+  lines.push("");
+  lines.push("הזמנה בפקודה אחת (דוגמה):");
+  lines.push("הזמנה שם=דניאל; משלוח; כתובת=תל אביב דיזנגוף 10; פריטים=BR001x2,NK010x1; הערות=בלי אריזה");
+  return lines.join("\n");
+}
+
+function getOrCreateCustomerByPhone(phone, profileName, nameMaybe, addressMaybe) {
+  const row = db.prepare("SELECT * FROM customers WHERE phone=?").get(phone);
+  const ts = nowIso();
+
+  if (row) {
+    const nextName = nameMaybe || row.name;
+    const nextAddress = addressMaybe || row.address;
+    const nextProfile = profileName || row.profile_name;
+
+    db.prepare(
+      `UPDATE customers
+       SET name=?, address=?, profile_name=?, updated_at=?
+       WHERE phone=?`
+    ).run(nextName, nextAddress, nextProfile, ts, phone);
+
+    return db.prepare("SELECT * FROM customers WHERE phone=?").get(phone);
+  }
+
+  db.prepare(
+    `INSERT INTO customers(phone, name, profile_name, address, created_at, updated_at)
+     VALUES(?,?,?,?,?,?)`
+  ).run(phone, nameMaybe || null, profileName || null, addressMaybe || null, ts, ts);
+
+  return db.prepare("SELECT * FROM customers WHERE phone=?").get(phone);
+}
+
+function nextOrderNumber() {
+  const row = db.prepare("SELECT MAX(order_number) AS maxn FROM orders").get();
+  const maxn = row?.maxn ? parseInt(row.maxn, 10) : 1000;
+  return maxn + 1;
+}
+
+function computeOrderTotal(resolvedItems) {
+  let total = 0;
+  for (const it of resolvedItems) total += it.line_total;
+  return total;
+}
+
+function createOrderTx(customerId, itemsRequested, deliveryMode, address, notes) {
+  const tx = db.transaction(() => {
+    const resolvedItems = [];
+
+    for (const reqItem of itemsRequested) {
+      const product = getProductBySku(reqItem.sku);
+      if (!product || product.is_active !== 1) {
+        throw new Error(`SKU לא קיים/לא פעיל: ${reqItem.sku}`);
+      }
+      if (product.stock_qty < reqItem.qty) {
+        throw new Error(`אין מספיק מלאי ל-${product.sku} (נשאר ${product.stock_qty})`);
+      }
+
+      const unitPrice = parseInt(product.price, 10);
+      const lineTotal = unitPrice * reqItem.qty;
+
+      resolvedItems.push({
+        sku: product.sku,
+        name: product.name,
+        qty: reqItem.qty,
+        unit_price: unitPrice,
+        line_total: lineTotal,
+        product_id: product.id,
+      });
+    }
+
+    const orderNumber = nextOrderNumber();
+    const ts = nowIso();
+
+    db.prepare(
+      `INSERT INTO orders(order_number, customer_id, status, source, delivery_mode, address, notes, total_amount, created_at, updated_at)
+       VALUES(?,?,?,?,?,?,?,?,?,?)`
+    ).run(orderNumber, customerId, "new", "whatsapp", deliveryMode || null, address || null, notes || null, 0, ts, ts);
+
+    const order = db.prepare("SELECT * FROM orders WHERE order_number=?").get(orderNumber);
+
+    for (const it of resolvedItems) {
+      db.prepare(
+        `INSERT INTO order_items(order_id, sku, name, qty, unit_price, line_total)
+         VALUES(?,?,?,?,?,?)`
+      ).run(order.id, it.sku, it.name, it.qty, it.unit_price, it.line_total);
+
+      db.prepare("UPDATE products SET stock_qty = stock_qty - ?, updated_at=? WHERE id=?").run(
+        it.qty,
+        ts,
+        it.product_id
+      );
+
+      db.prepare(
+        `INSERT INTO inventory_movements(product_id, movement_type, quantity, reason, order_id, created_at)
+         VALUES(?,?,?,?,?,?)`
+      ).run(it.product_id, "OUT", it.qty, "order", order.id, ts);
+    }
+
+    const total = computeOrderTotal(resolvedItems);
+    db.prepare("UPDATE orders SET total_amount=?, updated_at=? WHERE id=?").run(total, ts, order.id);
+
+    db.prepare(
+      `UPDATE customers
+       SET last_order_at=?, total_orders=total_orders+1, total_spent=total_spent+?, updated_at=?
+       WHERE id=?`
+    ).run(ts, total, ts, customerId);
+
+    return { orderNumber, resolvedItems, total };
+  });
+
+  return tx();
+}
+
+// ------------------------------
+// One-command order parser
+// ------------------------------
+function parseOneCommandOrder(text) {
+  // Accepts:
+  // הזמנה שם=...; טלפון=...; משלוח|איסוף; כתובת=...; פריטים=BR001x2,NK010x1; הערות=...
+  const t = normalizeText(text);
+
+  const m = /^הזמנה\s+(.+)$/i.exec(t);
+  if (!m) return null;
+
+  const body = m[1];
+
+  const parts = body
+    .split(";")
+    .map((p) => normalizeText(p))
+    .filter(Boolean);
+
+  const out = {
+    name: null,
+    phone: null,
+    deliveryMode: null, // "delivery" | "pickup"
+    address: null,
+    items: null, // [{sku, qty}]
+    notes: null,
+  };
+
+  // allow "משלוח" / "איסוף" as standalone part
+  const kv = {};
+  for (const p of parts) {
+    if (p === "משלוח") {
+      out.deliveryMode = "delivery";
+      continue;
+    }
+    if (p === "איסוף" || p === "איסוף עצמי") {
+      out.deliveryMode = "pickup";
+      continue;
+    }
+    const eq = p.indexOf("=");
+    if (eq > 0) {
+      const k = normalizeText(p.slice(0, eq)).toLowerCase();
+      const v = normalizeText(p.slice(eq + 1));
+      kv[k] = v;
+    }
+  }
+
+  if (kv["שם"]) out.name = kv["שם"];
+  if (kv["טלפון"]) out.phone = kv["טלפון"];
+  if (kv["כתובת"]) out.address = kv["כתובת"];
+  if (kv["הערות"]) out.notes = kv["הערות"];
+  if (kv["פריטים"]) {
+    const raw = kv["פריטים"];
+    const items = raw
+      .split(",")
+      .map((x) => normalizeText(x))
+      .filter(Boolean)
+      .map((x) => {
+        const m2 = /^([A-Za-z0-9\-_]+)\s*(?:x|\*)\s*(\d+)$/i.exec(x);
+        if (!m2) return null;
+        return { sku: String(m2[1]).toUpperCase(), qty: parseInt(m2[2], 10) };
+      });
+
+    if (items.some((x) => !x || !Number.isInteger(x.qty) || x.qty <= 0)) return null;
+    out.items = items;
+  }
+
+  // Accept synonyms (optional):
+  if (kv["mode"]) {
+    const v = kv["mode"].toLowerCase();
+    if (v.includes("del")) out.deliveryMode = "delivery";
+    if (v.includes("pick")) out.deliveryMode = "pickup";
+  }
+
+  return out;
+}
+
+function orderHelpText() {
+  return [
+    `כדי לבצע הזמנה בפקודה אחת שלחו:`,
+    "",
+    `הזמנה שם=דניאל; משלוח; כתובת=תל אביב דיזנגוף 10; פריטים=BR001x2,NK010x1; הערות=בלי אריזה`,
+    "",
+    `או איסוף עצמי:`,
+    `הזמנה שם=נועה; איסוף; פריטים=BR001x1; הערות=להגיע ב-18:00`,
+    "",
+    `פקודות נוספות: תפריט | סטטוס 1001 | עזרה`,
+  ].join("\n");
+}
+
+async function handleCustomerMessage(phoneFromWa, profileName, text) {
+  const msg = normalizeText(text);
+
+  if (msg === "עזרה") {
+    await sendWhatsAppText(phoneFromWa, orderHelpText());
+    return;
+  }
+
+  if (msg === "תפריט") {
+    await sendWhatsAppText(phoneFromWa, formatMenu(listActiveProducts()));
+    return;
+  }
+
+  const statusMatch = /^סטטוס\s+(\d+)$/i.exec(msg);
+  if (statusMatch) {
+    const orderNumber = parseInt(statusMatch[1], 10);
+    const row = db
+      .prepare(
+        `SELECT o.order_number, o.status, o.total_amount, o.created_at
+         FROM orders o
+         JOIN customers c ON c.id=o.customer_id
+         WHERE o.order_number=? AND c.phone=?`
+      )
+      .get(orderNumber, phoneFromWa);
+
+    if (!row) {
+      await sendWhatsAppText(phoneFromWa, `לא מצאתי הזמנה #${orderNumber} עבור המספר הזה.`);
+      return;
+    }
+
+    await sendWhatsAppText(
+      phoneFromWa,
+      `סטטוס להזמנה #${row.order_number}: ${row.status}\nסה״כ: ${row.total_amount}₪\nנוצרה: ${row.created_at}`
+    );
+    return;
+  }
+
+  const parsed = parseOneCommandOrder(msg);
+  if (!parsed) {
+    await sendWhatsAppText(
+      phoneFromWa,
+      `לא הבנתי 🙏\nכתבו: תפריט | עזרה | הזמנה ... | סטטוס 1001`
+    );
+    return;
+  }
+
+  if (!parsed.items || parsed.items.length === 0) {
+    await sendWhatsAppText(phoneFromWa, `חסר שדה פריטים.\n\n${orderHelpText()}`);
+    return;
+  }
+
+  // phone: prefer explicit טלפון=..., else WA from
+  const customerPhone = normalizeText(parsed.phone || phoneFromWa);
+
+  if (parsed.deliveryMode === "delivery" && !parsed.address) {
+    await sendWhatsAppText(customerPhone, `בחרת משלוח אבל חסרה כתובת.\n\n${orderHelpText()}`);
+    return;
+  }
+
+  const customer = getOrCreateCustomerByPhone(customerPhone, profileName, parsed.name, parsed.address);
+
+  try {
+    const { orderNumber, resolvedItems, total } = createOrderTx(
+      customer.id,
+      parsed.items,
+      parsed.deliveryMode,
+      parsed.address,
+      parsed.notes
+    );
+
+    const lines = [`הזמנה התקבלה ✅ (#${orderNumber})`, ""];
+    for (const it of resolvedItems) lines.push(`- ${it.sku}: ${it.name} x${it.qty} = ${it.line_total}₪`);
+    lines.push("");
+    lines.push(`סה״כ: ${total}₪`);
+    lines.push(`סטטוס: new`);
+    lines.push("");
+    lines.push(`לבדיקת סטטוס: סטטוס ${orderNumber}`);
+
+    await sendWhatsAppText(customerPhone, lines.join("\n"));
+  } catch (e) {
+    await sendWhatsAppText(customerPhone, `לא הצלחתי ליצור הזמנה: ${String(e.message || e)}\nכתבו: תפריט`);
+  }
+}
+
+// ------------------------------
+// WhatsApp Webhook
+// ------------------------------
+app.get("/wa/webhook", (req, res) => {
+  const mode = req.query["hub.mode"];
+  const token = req.query["hub.verify_token"];
+  const challenge = req.query["hub.challenge"];
+
+  if (mode === "subscribe" && token && token === VERIFY_TOKEN) {
+    return res.status(200).send(challenge);
+  }
+  return res.status(403).send("forbidden");
+});
+
+app.post("/wa/webhook", async (req, res) => {
+  const incoming = extractIncomingTextMessages(req.body);
+  for (const m of incoming) {
+    try {
+      await handleCustomerMessage(m.from, m.profileName, m.text);
+    } catch (err) {
+      // eslint-disable-next-line no-console
+      console.error("Webhook handler error:", err?.response?.data || err?.message || err);
+    }
+  }
+  return res.status(200).send("ok");
+});
+
+// ------------------------------
+// Web Admin (Browser UI) - Basic Auth
+// ------------------------------
+function parseBasicAuth(headerValue) {
+  if (!headerValue || !headerValue.startsWith("Basic ")) return null;
+  const b64 = headerValue.slice("Basic ".length);
+  const decoded = Buffer.from(b64, "base64").toString("utf8");
+  const idx = decoded.indexOf(":");
+  if (idx < 0) return null;
+  return { user: decoded.slice(0, idx), pass: decoded.slice(idx + 1) };
+}
+
+function requireBasicAuth(req, res, next) {
+  const creds = parseBasicAuth(req.header("authorization"));
+  if (!creds || creds.user !== ADMIN_BASIC_USER || creds.pass !== ADMIN_BASIC_PASS) {
+    res.setHeader("WWW-Authenticate", 'Basic realm="CRM Admin"');
+    return res.status(401).send("Unauthorized");
+  }
+  return next();
+}
+
+function htmlPage(title, bodyHtml) {
+  return `<!doctype html>
+<html lang="he" dir="rtl">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>${title}</title>
+  <style>
+    body { font-family: Arial, sans-serif; margin: 16px; }
+    a { text-decoration: none; }
+    .nav a { margin-left: 10px; }
+    table { border-collapse: collapse; width: 100%; margin-top: 12px; }
+    th, td { border: 1px solid #ddd; padding: 8px; vertical-align: top; }
+    th { background: #f6f6f6; }
+    .row { display:flex; gap:12px; flex-wrap: wrap; }
+    .card { border:1px solid #ddd; border-radius:10px; padding:12px; min-width: 260px; }
+    input, select, textarea { padding:8px; width: 100%; box-sizing: border-box; }
+    button { padding:8px 12px; cursor:pointer; }
+    .muted { color:#666; font-size: 12px; }
+  </style>
+</head>
+<body>
+  <div class="nav">
+    <b>${BUSINESS_NAME} - CRM</b>
+    &nbsp;|&nbsp;
+    <a href="/admin">דשבורד</a>
+    <a href="/admin/orders">הזמנות</a>
+    <a href="/admin/customers">לקוחות</a>
+    <a href="/admin/products">מוצרים</a>
+  </div>
+  <hr/>
+  ${bodyHtml}
+</body>
+</html>`;
+}
+
+app.get("/admin", requireBasicAuth, (req, res) => {
+  const stats = {
+    customers: db.prepare("SELECT COUNT(*) AS n FROM customers").get().n,
+    products: db.prepare("SELECT COUNT(*) AS n FROM products").get().n,
+    orders: db.prepare("SELECT COUNT(*) AS n FROM orders").get().n,
+    lowStock: db
+      .prepare("SELECT COUNT(*) AS n FROM products WHERE is_active=1 AND stock_qty <= min_stock")
+      .get().n,
+  };
+
+  const body = `
+    <div class="row">
+      <div class="card"><h3>לקוחות</h3><div>${stats.customers}</div></div>
+      <div class="card"><h3>מוצרים</h3><div>${stats.products}</div></div>
+      <div class="card"><h3>הזמנות</h3><div>${stats.orders}</div></div>
+      <div class="card"><h3>מלאי נמוך</h3><div>${stats.lowStock}</div></div>
+    </div>
+
+    <div class="card" style="margin-top:16px;">
+      <h3>טיפ מהיר</h3>
+      <div class="muted">בוואטסאפ שלחו ללקוח "תפריט" כדי לקבל SKU ואז "הזמנה ..." בפקודה אחת.</div>
+    </div>
+  `;
+  res.send(htmlPage("Admin", body));
+});
+
+app.get("/admin/customers", requireBasicAuth, (req, res) => {
+  const customers = db
+    .prepare(
+      `SELECT id, phone, name, profile_name, address, last_order_at, total_orders, total_spent, created_at
+       FROM customers
+       ORDER BY id DESC
+       LIMIT 500`
+    )
+    .all();
+
+  const rows = customers
+    .map(
+      (c) => `
+    <tr>
+      <td>${c.id}</td>
+      <td>${c.phone}</td>
+      <td>${c.name || ""}</td>
+      <td>${c.profile_name || ""}</td>
+      <td>${c.address || ""}</td>
+      <td>${c.total_orders}</td>
+      <td>${c.total_spent}₪</td>
+      <td>${c.last_order_at || ""}</td>
+      <td class="muted">${c.created_at}</td>
+    </tr>`
+    )
+    .join("");
+
+  const body = `
+    <h2>לקוחות</h2>
+    <table>
+      <thead>
+        <tr>
+          <th>ID</th><th>טלפון</th><th>שם</th><th>פרופיל</th><th>כתובת</th>
+          <th>סה״כ הזמנות</th><th>סה״כ הוצאה</th><th>הזמנה אחרונה</th><th>נוצר</th>
+        </tr>
+      </thead>
+      <tbody>${rows || `<tr><td colspan="9">אין נתונים</td></tr>`}</tbody>
+    </table>
+  `;
+  res.send(htmlPage("Customers", body));
+});
+
+app.get("/admin/products", requireBasicAuth, (req, res) => {
+  const products = db
+    .prepare(
+      `SELECT id, sku, name, price, stock_qty, min_stock, is_active, updated_at
+       FROM products
+       ORDER BY name ASC`
+    )
+    .all();
+
+  const rows = products
+    .map((p) => {
+      const active = p.is_active === 1 ? "כן" : "לא";
+      const low = p.stock_qty <= p.min_stock ? "⚠️" : "";
+      return `
+      <tr>
+        <td>${p.id}</td>
+        <td>${p.sku} ${low}</td>
+        <td>${p.name}</td>
+        <td>${p.price}₪</td>
+        <td>${p.stock_qty}</td>
+        <td>${p.min_stock}</td>
+        <td>${active}</td>
+        <td class="muted">${p.updated_at}</td>
+      </tr>`;
+    })
+    .join("");
+
+  const body = `
+    <h2>מוצרים</h2>
+
+    <div class="row">
+      <div class="card" style="flex:1;">
+        <h3>הוספת מוצר</h3>
+        <form method="post" action="/admin/products/create">
+          <label>SKU</label><input name="sku" required />
+          <label>שם</label><input name="name" required />
+          <label>מחיר (₪)</label><input name="price" type="number" min="0" required />
+          <label>מלאי התחלתי</label><input name="stock_qty" type="number" value="0" />
+          <label>מינימום מלאי</label><input name="min_stock" type="number" value="0" />
+          <label>פעיל</label>
+          <select name="is_active">
+            <option value="1" selected>כן</option>
+            <option value="0">לא</option>
+          </select>
+          <div style="margin-top:10px;"><button type="submit">שמור</button></div>
+        </form>
+      </div>
+
+      <div class="card" style="flex:1;">
+        <h3>עדכון מלאי (דלתא)</h3>
+        <form method="post" action="/admin/products/stock">
+          <label>SKU</label><input name="sku" required />
+          <label>כמות (אפשר שלילי)</label><input name="quantity" type="number" required />
+          <label>סיבה</label><input name="reason" value="manual_adjustment" />
+          <div style="margin-top:10px;"><button type="submit">עדכן</button></div>
+        </form>
+        <div class="muted">דוגמה: quantity = -2 יוריד 2 מהמחסן.</div>
+      </div>
+    </div>
+
+    <table>
+      <thead>
+        <tr>
+          <th>ID</th><th>SKU</th><th>שם</th><th>מחיר</th><th>מלאי</th><th>מינ׳</th><th>פעיל</th><th>עודכן</th>
+        </tr>
+      </thead>
+      <tbody>${rows || `<tr><td colspan="8">אין מוצרים</td></tr>`}</tbody>
+    </table>
+  `;
+  res.send(htmlPage("Products", body));
+});
+
+app.post("/admin/products/create", requireBasicAuth, (req, res) => {
+  const sku = String(req.body?.sku || "").trim().toUpperCase();
+  const name = String(req.body?.name || "").trim();
+  const price = parseInt(req.body?.price, 10);
+  const stockQty = parseInt(req.body?.stock_qty ?? 0, 10);
+  const minStock = parseInt(req.body?.min_stock ?? 0, 10);
+  const isActive = String(req.body?.is_active ?? "1") === "1" ? 1 : 0;
+
+  if (!sku || !name || !Number.isInteger(price) || price < 0) {
+    return res.status(400).send("Invalid form");
+  }
+
+  const ts = nowIso();
+  try {
+    db.prepare(
+      `INSERT INTO products(sku, name, price, stock_qty, min_stock, is_active, created_at, updated_at)
+       VALUES(?,?,?,?,?,?,?,?)`
+    ).run(
+      sku,
+      name,
+      price,
+      Number.isInteger(stockQty) ? stockQty : 0,
+      Number.isInteger(minStock) ? minStock : 0,
+      isActive,
+      ts,
+      ts
+    );
+  } catch {
+    // ignore, show in UI as just "already exists"
+  }
+  res.redirect("/admin/products");
+});
+
+app.post("/admin/products/stock", requireBasicAuth, (req, res) => {
+  const sku = String(req.body?.sku || "").trim().toUpperCase();
+  const delta = parseInt(req.body?.quantity, 10);
+  const reason = String(req.body?.reason || "manual_adjustment").trim();
+  if (!sku || !Number.isInteger(delta)) return res.status(400).send("Invalid form");
+
+  const product = getProductBySku(sku);
+  if (!product) return res.status(404).send("Product not found");
+
+  const ts = nowIso();
+  const tx = db.transaction(() => {
+    db.prepare("UPDATE products SET stock_qty = stock_qty + ?, updated_at=? WHERE id=?").run(delta, ts, product.id);
+    db.prepare(
+      `INSERT INTO inventory_movements(product_id, movement_type, quantity, reason, order_id, created_at)
+       VALUES(?,?,?,?,?,?)`
+    ).run(product.id, delta >= 0 ? "IN" : "OUT", Math.abs(delta), reason, null, ts);
+  });
+
+  tx();
+  res.redirect("/admin/products");
+});
+
+app.get("/admin/orders", requireBasicAuth, (req, res) => {
+  const orders = db
+    .prepare(
+      `SELECT o.id, o.order_number, o.status, o.total_amount, o.delivery_mode, o.address, o.notes, o.created_at,
+              c.phone, COALESCE(c.name, c.profile_name, '') AS customer_name
+       FROM orders o
+       JOIN customers c ON c.id=o.customer_id
+       ORDER BY o.id DESC
+       LIMIT 500`
+    )
+    .all();
+
+  const rows = orders
+    .map(
+      (o) => `
+    <tr>
+      <td><a href="/admin/orders/${o.order_number}">#${o.order_number}</a></td>
+      <td>${o.customer_name}</td>
+      <td>${o.phone}</td>
+      <td>${o.status}</td>
+      <td>${o.total_amount}₪</td>
+      <td>${o.delivery_mode || ""}</td>
+      <td>${o.address || ""}</td>
+      <td>${o.notes || ""}</td>
+      <td class="muted">${o.created_at}</td>
+    </tr>`
+    )
+    .join("");
+
+  const body = `
+    <h2>הזמנות</h2>
+    <table>
+      <thead>
+        <tr>
+          <th>מס׳</th><th>לקוח</th><th>טלפון</th><th>סטטוס</th><th>סה״כ</th>
+          <th>סוג</th><th>כתובת</th><th>הערות</th><th>נוצר</th>
+        </tr>
+      </thead>
+      <tbody>${rows || `<tr><td colspan="9">אין הזמנות</td></tr>`}</tbody>
+    </table>
+  `;
+  res.send(htmlPage("Orders", body));
+});
+
+app.get("/admin/orders/:orderNumber", requireBasicAuth, (req, res) => {
+  const orderNumber = parseInt(req.params.orderNumber, 10);
+  if (!Number.isInteger(orderNumber)) return res.status(400).send("Bad order number");
+
+  const order = db
+    .prepare(
+      `SELECT o.*, c.phone, COALESCE(c.name, c.profile_name, '') AS customer_name
+       FROM orders o
+       JOIN customers c ON c.id=o.customer_id
+       WHERE o.order_number=?`
+    )
+    .get(orderNumber);
+
+  if (!order) return res.status(404).send("Not found");
+
+  const items = db
+    .prepare(
+      `SELECT sku, name, qty, unit_price, line_total
+       FROM order_items
+       WHERE order_id=?
+       ORDER BY id ASC`
+    )
+    .all(order.id);
+
+  const itemsRows = items
+    .map(
+      (it) => `
+    <tr>
+      <td>${it.sku || ""}</td>
+      <td>${it.name}</td>
+      <td>${it.qty}</td>
+      <td>${it.unit_price}₪</td>
+      <td>${it.line_total}₪</td>
+    </tr>`
+    )
+    .join("");
+
+  const body = `
+    <h2>הזמנה #${order.order_number}</h2>
+
+    <div class="card">
+      <div><b>לקוח:</b> ${order.customer_name}</div>
+      <div><b>טלפון:</b> ${order.phone}</div>
+      <div><b>סטטוס:</b> ${order.status}</div>
+      <div><b>סה״כ:</b> ${order.total_amount}₪</div>
+      <div><b>אופן קבלה:</b> ${order.delivery_mode || ""}</div>
+      <div><b>כתובת:</b> ${order.address || ""}</div>
+      <div><b>הערות:</b> ${order.notes || ""}</div>
+      <div class="muted"><b>נוצר:</b> ${order.created_at}</div>
+    </div>
+
+    <div class="row" style="margin-top:12px;">
+      <div class="card" style="flex:1;">
+        <h3>פריטים</h3>
+        <table>
+          <thead><tr><th>SKU</th><th>שם</th><th>כמות</th><th>יח׳</th><th>סה״כ</th></tr></thead>
+          <tbody>${itemsRows || `<tr><td colspan="5">אין פריטים</td></tr>`}</tbody>
+        </table>
+      </div>
+
+      <div class="card" style="flex:1;">
+        <h3>עדכון סטטוס</h3>
+        <form method="post" action="/admin/orders/${order.order_number}/status">
+          <label>סטטוס</label>
+          <select name="status">
+            ${["new", "processing", "ready", "shipped", "completed", "cancelled"]
+              .map((s) => `<option value="${s}" ${s === order.status ? "selected" : ""}>${s}</option>`)
+              .join("")}
+          </select>
+          <div style="margin-top:10px;"><button type="submit">שמור</button></div>
+        </form>
+        <div class="muted">המערכת תנסה לשלוח עדכון ללקוח בוואטסאפ.</div>
+      </div>
+    </div>
+  `;
+
+  res.send(htmlPage(`Order #${order.order_number}`, body));
+});
+
+app.post("/admin/orders/:orderNumber/status", requireBasicAuth, async (req, res) => {
+  const orderNumber = parseInt(req.params.orderNumber, 10);
+  const status = String(req.body?.status || "").trim();
+  const allowed = ["new", "processing", "ready", "shipped", "completed", "cancelled"];
+  if (!Number.isInteger(orderNumber) || !allowed.includes(status)) return res.status(400).send("Invalid");
+
+  const row = db
+    .prepare(
+      `SELECT o.id, o.order_number, c.phone
+       FROM orders o
+       JOIN customers c ON c.id=o.customer_id
+       WHERE o.order_number=?`
+    )
+    .get(orderNumber);
+
+  if (!row) return res.status(404).send("Not found");
+
+  db.prepare("UPDATE orders SET status=?, updated_at=? WHERE id=?").run(status, nowIso(), row.id);
+
+  try {
+    await sendWhatsAppText(row.phone, `עדכון להזמנה #${row.order_number}: הסטטוס כעת הוא ${status}.`);
+  } catch (err) {
+    // eslint-disable-next-line no-console
+    console.error("Failed sending status update:", err?.response?.data || err?.message || err);
+  }
+
+  res.redirect(`/admin/orders/${orderNumber}`);
+});
+
+// Health
+app.get("/", (req, res) => res.send("ok"));
+
+initDb();
+app.listen(PORT, () => {
+  // eslint-disable-next-line no-console
+  console.log(`CRM bot running: http://localhost:${PORT}`);
+  // eslint-disable-next-line no-console
+  console.log(`Admin UI: http://localhost:${PORT}/admin (Basic Auth)`);
+  if (!waEnabled()) {
+    // eslint-disable-next-line no-console
+    console.log("WhatsApp sending disabled (missing WHATSAPP_TOKEN or PHONE_NUMBER_ID). Webhook can still receive.");
+  }
+});
